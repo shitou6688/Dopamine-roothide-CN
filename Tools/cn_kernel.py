@@ -28,9 +28,9 @@ Commands
 --------
   selftest              Verify the remote-zip reader against a synthetic ZIP64 file.
   probe   --url URL     Inspect a real IPSW (uses only a few KB of traffic).
-  index   --out FILE    Build a schema-1 KernelIndex.plist (single target,
+  index   --out FILE    Build a schema-3 KernelIndex.plist (single target,
                         includes SHA-256 of each downloaded kernel image).
-  fullindex --out FILE  Build a schema-2 index covering every iPhone/iPad/iPod
+  fullindex --out FILE  Build a schema-3 index covering every iPhone/iPad/iPod
                         and every firmware version Dopamine supports. Reads
                         only ZIP central directories (CRC32 instead of SHA-256),
                         concurrently, so thousands of IPSWs stay cheap.
@@ -218,11 +218,18 @@ class RemoteZip:
         return result
 
     def data_offset(self, entry: dict) -> int:
+        cache = getattr(self, "_offset_cache", None)
+        if cache is None:
+            cache = self._offset_cache = {}
+        if entry["name"] in cache:
+            return cache[entry["name"]]
         head = self.fetch(entry["header_offset"], 30)
         if head[:4] != LOCAL:
             raise RuntimeError(f"bad local header for {entry['name']}")
         nlen, elen = struct.unpack("<HH", head[26:30])
-        return entry["header_offset"] + 30 + nlen + elen
+        offset = entry["header_offset"] + 30 + nlen + elen
+        cache[entry["name"]] = offset
+        return offset
 
     def read(self, name: str) -> bytes:
         entry = self.entries()[name]
@@ -322,39 +329,92 @@ def resolve_firmware_url(device: str, build: str,
     die(f"build {build} not found for {device}. Recent: {available}")
 
 
-def pick_kernel_names(rz: RemoteZip) -> dict[str, str]:
-    """Resolve the kernelcache / SPTM / TXM member names of an IPSW."""
+_BOARDCONFIG_CACHE: dict[str, list[str]] = {}
+
+
+def boardconfigs_for_device(device: str) -> list[str]:
+    """Exact boardconfig(s) for a product type, from the ipsw.me catalog.
+
+    This mapping is what makes index selection exact: a shared IPSW can
+    carry several kernelcaches (e.g. A12X ipad8 + A12Z ipad8b), and only the
+    BuildIdentity whose Info.DeviceClass equals this device's boardconfig
+    holds the right one. Never guess from the first identity.
+    """
+    if device in _BOARDCONFIG_CACHE:
+        return _BOARDCONFIG_CACHE[device]
+    boards: list[str] = []
+    try:
+        j = _get_json(IPSW_API.format(device=device), timeout=30)
+        for b in j.get("boards") or []:
+            bc = str(b.get("boardconfig") or "").strip().lower()
+            if bc and bc not in boards:
+                boards.append(bc)
+        bc = str(j.get("boardconfig") or "").strip().lower()
+        if bc and bc not in boards:
+            boards.append(bc)
+    except Exception as exc:
+        log(f"boardconfig lookup {device}: {type(exc).__name__}: {exc}")
+    _BOARDCONFIG_CACHE[device] = boards
+    return boards
+
+
+def pick_kernel_names(rz: RemoteZip, device: str = "",
+                      boardconfigs: list[str] | None = None) -> dict[str, str]:
+    """Resolve kernelcache / SPTM / TXM for one exact device from an IPSW.
+
+    Selection mirrors upstream libgrabkernel2: skip Research variants and
+    require Info.DeviceClass == the device's boardconfig (lowercase). When
+    the identity also carries Ap,ProductType it must equal the device.
+    SPTM/TXM are taken from that same identity only. No match raises, so
+    the caller skips the index entry and the device falls back to the L2
+    runtime resolver instead of downloading another chip's kernel.
+    """
+    if boardconfigs is None:
+        boardconfigs = boardconfigs_for_device(device) if device else []
+    boardconfigs = [b.strip().lower() for b in boardconfigs if b and b.strip()]
+    if not device and not boardconfigs:
+        raise RuntimeError("pick_kernel_names needs a device/boardconfig; "
+                           "refusing to take the first BuildIdentity")
     names = rz.entries().keys()
     manifest_name = next(
         (n for n in names if n.lower().endswith("buildmanifest.plist")), None)
     if not manifest_name:
         raise RuntimeError("BuildManifest.plist missing")
-    manifest = plistlib.loads(rz.read(manifest_name))
-    found: dict[str, str] = {}
+    manifest = getattr(rz, "_manifest_cache", None)
+    if manifest is None:
+        manifest = plistlib.loads(rz.read(manifest_name))
+        rz._manifest_cache = manifest  # type: ignore[attr-defined]
+    supported = manifest.get("SupportedProductTypes") or []
+    if device and supported and device not in supported:
+        raise RuntimeError(f"{device} not in SupportedProductTypes {supported}")
     for ident in manifest.get("BuildIdentities", []):
+        info = ident.get("Info") or {}
+        if str(info.get("Variant") or "").startswith("Research"):
+            continue
+        device_class = str(info.get("DeviceClass") or "").strip().lower()
+        if boardconfigs and device_class not in boardconfigs:
+            continue
+        product = str(ident.get("Ap,ProductType") or "")
+        if device and product and product != device:
+            continue
+        if not boardconfigs and not (device and product == device):
+            continue
         man = ident.get("Manifest", {})
+        found: dict[str, str] = {}
         for key, slot in (("KernelCache", "kernel"),
                           ("Ap,SecurePageTableMonitor", "sptm"),
                           ("Ap,TrustedExecutionMonitor", "txm")):
             path = (man.get(key) or {}).get("Info", {}).get("Path")
-            if path and slot not in found:
-                if path in rz.entries():
-                    found[slot] = path
-        if "kernel" in found:
-            break
-    # Some OTA/manifest variants expose these only as plain files.
-    for n in names:
-        low = n.lower()
-        if "kernel" not in found and low.startswith("kernelcache."):
-            found["kernel"] = n
-        if "sptm" not in found and low.endswith("sptm.im4p"):
-            found["sptm"] = n
-        if "txm" not in found and low.endswith("txm.im4p"):
-            found["txm"] = n
-    if "kernel" not in found:
-        raise RuntimeError("kernelcache member not found in IPSW")
-    found["manifest"] = manifest_name
-    return found
+            if path and path in rz.entries():
+                found[slot] = path
+        if "kernel" not in found:
+            continue
+        found["manifest"] = manifest_name
+        found["boardconfig"] = device_class
+        return found
+    raise RuntimeError(
+        f"no BuildIdentity matches device={device or '?'} "
+        f"boardconfig={','.join(boardconfigs) or '?'}; skipping entry (L2 fallback)")
 
 
 def sha256(data: bytes) -> str:
@@ -370,7 +430,22 @@ def cmd_selftest(_args) -> None:
     """Build a local ZIP64 file and verify range parsing against a file:// URL."""
     import tempfile
     payloads = {
-        "BuildManifest.plist": plistlib.dumps({"BuildIdentities": []}),
+        "BuildManifest.plist": plistlib.dumps({
+            "SupportedProductTypes": ["iPad8,9", "iPad8,11"],
+            "BuildIdentities": [
+                {"Ap,ProductType": "iPad8,9",
+                 "Info": {"DeviceClass": "j417ap", "Variant": "Customer Erase Install (IPSW)"},
+                 "Manifest": {"KernelCache": {"Info": {"Path": "kernelcache.release.wrong"}}}},
+                {"Ap,ProductType": "iPad8,11",
+                 "Info": {"DeviceClass": "j420ap", "Variant": "Research Customer Erase Install (IPSW)"},
+                 "Manifest": {"KernelCache": {"Info": {"Path": "kernelcache.release.wrong"}}}},
+                {"Ap,ProductType": "iPad8,11",
+                 "Info": {"DeviceClass": "j420ap", "Variant": "Customer Erase Install (IPSW)"},
+                 "Manifest": {"KernelCache": {"Info": {"Path": "kernelcache.release.test"}},
+                              "Ap,SecurePageTableMonitor": {"Info": {"Path": "Firmware/sptm.im4p"}},
+                              "Ap,TrustedExecutionMonitor": {"Info": {"Path": "Firmware/txm.im4p"}}}},
+            ]}),
+        "kernelcache.release.wrong": b"WRONG-CHIP" * 100,
         "kernelcache.release.test": bytes(range(256)) * 400,
         "Firmware/sptm.im4p": b"SPTM" * 1024,
         "Firmware/txm.im4p": b"TXM!" * 1024,
@@ -418,6 +493,15 @@ def cmd_selftest(_args) -> None:
             assert rz.size == os.path.getsize(path), "size"
             entries = rz.entries()
             assert set(payloads) == set(entries), f"entries: {entries.keys()}"
+            picked = pick_kernel_names(rz, device="iPad8,11", boardconfigs=["J420AP"])
+            assert picked["kernel"] == "kernelcache.release.test", picked
+            assert picked["sptm"] == "Firmware/sptm.im4p", picked
+            try:
+                pick_kernel_names(rz, device="iPad8,11", boardconfigs=["j999ap"])
+                raise AssertionError("mismatched boardconfig must not fall back to first identity")
+            except RuntimeError:
+                pass
+            log("selftest OK: boardconfig-exact pick skips wrong chip + Research, no first-identity fallback")
             for name, data in payloads.items():
                 got = rz.read(name)
                 assert got == data, f"content mismatch: {name}"
@@ -436,7 +520,9 @@ def cmd_selftest(_args) -> None:
 def cmd_probe(args) -> None:
     rz = RemoteZip(args.url)
     log(f"IPSW size: {rz.size} bytes")
-    names = pick_kernel_names(rz)
+    boards = [args.boardconfig] if getattr(args, "boardconfig", "") else None
+    names = pick_kernel_names(rz, device=getattr(args, "device", "") or "",
+                              boardconfigs=boards)
     for slot, name in names.items():
         info = rz.range_of(name)
         log(f"  {slot:9s} {name}  offset={info['offset']} len={info['length']} "
@@ -447,11 +533,12 @@ def cmd_probe(args) -> None:
 
 def _entry_for(urls: list[str], device: str, build: str) -> dict:
     rz = RemoteZip(urls[0])
-    names = pick_kernel_names(rz)
+    names = pick_kernel_names(rz, device=device)
     entry: dict = {
         "firmwareURLs": urls,
         "version": "",
         "ipswSize": rz.size,
+        "boardconfig": names.get("boardconfig", ""),
     }
     for slot in ("manifest", "kernel", "sptm", "txm"):
         if slot not in names:
@@ -467,7 +554,7 @@ def _entry_for(urls: list[str], device: str, build: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Full-coverage index (schema 2)
+# Full-coverage index (schema 3: boardconfig-exact selection)
 #
 # A single-target index can afford to download each 17 MB kernelcache and
 # store its SHA-256. Covering every jailbreakable device cannot: thousands of
@@ -508,8 +595,8 @@ def _catalog_devices(explicit_file: str | None) -> list[str]:
     return sorted(set(ids))
 
 
-def _device_targets(device: str) -> list[tuple[str, str, str, str]]:
-    """(device, build, marketing version, IPSW URL) for supported firmware."""
+def _device_targets(device: str) -> list[tuple[str, str, str, str, list[str]]]:
+    """(device, build, version, IPSW URL, boardconfigs) for supported firmware."""
     j = None
     for attempt in range(3):
         try:
@@ -522,7 +609,16 @@ def _device_targets(device: str) -> list[tuple[str, str, str, str]]:
             time.sleep(1 + attempt)
     if j is None:
         return []
-    out: list[tuple[str, str, str, str]] = []
+    boards: list[str] = []
+    for b in j.get("boards") or []:
+        bc = str(b.get("boardconfig") or "").strip().lower()
+        if bc and bc not in boards:
+            boards.append(bc)
+    bc = str(j.get("boardconfig") or "").strip().lower()
+    if bc and bc not in boards:
+        boards.append(bc)
+    _BOARDCONFIG_CACHE[device] = boards
+    out: list[tuple[str, str, str, str, list[str]]] = []
     seen: set[str] = set()
     for fw in j.get("firmwares", []):
         version = str(fw.get("version", ""))
@@ -533,15 +629,38 @@ def _device_targets(device: str) -> list[tuple[str, str, str, str]]:
         if not _in_support_range(version):
             continue
         seen.add(build)
-        out.append((device, build, version, url))
+        out.append((device, build, version, url, boards))
     return out
 
 
+_RZ_CACHE: dict[str, RemoteZip] = {}
+_RZ_CACHE_LOCK = None
+
+
+def _remote_zip_cached(url: str, timeout: int) -> RemoteZip:
+    # Many devices share one IPSW; probing its central directory once per
+    # URL instead of once per device keeps fullindex tractable.
+    global _RZ_CACHE_LOCK
+    import threading
+    if _RZ_CACHE_LOCK is None:
+        _RZ_CACHE_LOCK = threading.Lock()
+    with _RZ_CACHE_LOCK:
+        rz = _RZ_CACHE.get(url)
+    if rz is not None:
+        return rz
+    rz = RemoteZip(url, timeout=timeout, retries=4, quiet=True)
+    rz.entries()
+    with _RZ_CACHE_LOCK:
+        return _RZ_CACHE.setdefault(url, rz)
+
+
 def _entry_for_fast(urls: list[str], device: str, build: str,
-                    timeout: int = 25) -> dict:
-    rz = RemoteZip(urls[0], timeout=timeout, retries=2, quiet=True)
-    names = pick_kernel_names(rz)
-    entry: dict = {"firmwareURLs": urls, "ipswSize": rz.size}
+                    timeout: int = 25,
+                    boardconfigs: list[str] | None = None) -> dict:
+    rz = _remote_zip_cached(urls[0], timeout)
+    names = pick_kernel_names(rz, device=device, boardconfigs=boardconfigs)
+    entry: dict = {"firmwareURLs": urls, "ipswSize": rz.size,
+                   "boardconfig": names.get("boardconfig", "")}
     for slot in ("kernel", "sptm", "txm"):
         if slot in names:
             entry[slot] = rz.range_of(names[slot])
@@ -558,7 +677,7 @@ def cmd_fullindex(args) -> None:
         devices = devices[:args.device_limit]
     log(f"catalog: {len(devices)} iOS/iPadOS device identifiers")
 
-    targets: list[tuple[str, str, str, str]] = []
+    targets: list[tuple[str, str, str, str, list[str]]] = []
     with ThreadPoolExecutor(max_workers=min(16, args.workers)) as pool:
         for rows in pool.map(_device_targets, devices):
             targets.extend(rows)
@@ -571,11 +690,11 @@ def cmd_fullindex(args) -> None:
     entries: dict[str, dict] = {}
     skipped: list[tuple[str, str]] = []
 
-    def work(item: tuple[str, str, str, str]):
-        device, build, version, url = item
+    def work(item: tuple[str, str, str, str, list[str]]):
+        device, build, version, url, boards = item
         key = f"{device}|{build}"
         try:
-            entry = _entry_for_fast([url], device, build, timeout=args.timeout)
+            entry = _entry_for_fast([url], device, build, timeout=args.timeout, boardconfigs=boards)
             entry["version"] = version
             return key, entry, None
         except Exception as exc:
@@ -598,7 +717,7 @@ def cmd_fullindex(args) -> None:
     if not entries:
         die("no IPSW could be indexed; Apple CDN may be unreachable")
     doc = {
-        "schema": 2,
+        "schema": 3,
         "generatedAt": datetime.now(timezone.utc).isoformat(),
         "source": "ipsw.me device catalog + Apple CDN ZIP central directories",
         "coverage": {
@@ -661,7 +780,7 @@ def cmd_index(args) -> None:
         e["version"] = version
         entries[f"{device}|{build}"] = e
     doc = {
-        "schema": 1,
+        "schema": 3,
         "generatedAt": datetime.now(timezone.utc).isoformat(),
         "source": "AppleDB per-build endpoint + ipsw.me fallback (resolved at build time)",
         "entries": entries,
@@ -676,7 +795,7 @@ def cmd_fetch(args) -> None:
     device, build, explicit = _load_targets(args)[0]
     urls, _ = resolve_firmware_url(device, build, explicit)
     rz = RemoteZip(urls[0])
-    names = pick_kernel_names(rz)
+    names = pick_kernel_names(rz, device=device)
     os.makedirs(args.out, exist_ok=True)
     # Bundle names match upstream after cmd_patch adds .im4p lookups to
     # -accessibleSPTMPath / -accessibleTXMPath. IPSW members are IM4P payloads,
@@ -731,7 +850,10 @@ TXM_NEW = TXM_OLD + '''
 
 NEW_BLOCK = '''        NSString *documentsDir = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
         NSString *kernelcachePath = [documentsDir stringByAppendingPathComponent:@"kernelcache"];
-        if ([[NSFileManager defaultManager] fileExistsAtPath:kernelcachePath]) return kernelcachePath;
+        // Schema-3 cache validation: a kernelcache left by the old
+        // first-identity index may be another chip's kernel. Only reuse it
+        // when its meta / index CRC proves it matches this device+build.
+        if (DOCNValidateCachedKernel(documentsDir)) return kernelcachePath;
 
         // L1: metadata was resolved at build time; only Apple CDN Range
         // requests are needed. L2 = hardened grab_images() runtime resolve.
@@ -741,6 +863,7 @@ NEW_BLOCK = '''        NSString *documentsDir = [NSHomeDirectory() stringByAppen
         }
         [[DOUIManager sharedInstance] sendLog:@"Falling back to hardened runtime resolve (L2)" debug:NO];
         if (grab_images(documentsDir) == false) return nil;
+        DOCNWriteCacheMeta(documentsDir);
         return kernelcachePath;'''
 
 
@@ -846,6 +969,8 @@ def main() -> None:
 
     p = sub.add_parser("probe")
     p.add_argument("--url", required=True)
+    p.add_argument("--device", default="", help="exact product type, e.g. iPad8,11")
+    p.add_argument("--boardconfig", default="", help="exact boardconfig, e.g. j420ap")
 
     p = sub.add_parser("index")
     p.add_argument("--out", required=True)

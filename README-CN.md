@@ -36,7 +36,7 @@
 
 设备清单来自 `api.ipsw.me/v4/devices`，按 `-versionSupportString` 的范围过滤（iOS/iPadOS 15.0–18.7.1，A12/A13 PPL 分支另含 26.0–26.0.1），逐设备取其所有仍可访问的 IPSW 直链。索引键仍是 `<hw.machine>|<kern.osversion>`，命中就完全不碰 `appledb.dev`；查不到才回落到加固版 `grab_images()`（见合并版章节 L2）。
 
-`coverage=single` 则退回旧的按 `targets.txt` 生成单设备索引（schema 1，带 SHA-256），也可同时产出该设备的完全离线包。
+`coverage=single` 则退回旧的按 `targets.txt` 生成单设备索引（schema 3，带 SHA-256），也可同时产出该设备的完全离线包。
 
 ## 为什么原来必须挂代理
 
@@ -112,8 +112,8 @@ Relaxin 并不是"换了个国内下载源"。它把 kernelcache 里能静态确
 | 文件 | 作用 |
 | --- | --- |
 | `.github/workflows/build-cn.yml` | macOS runner 全流程：装 THEOS/Procursus/trustcache → 打补丁 → 解析元数据 → gmake → 重打包 → 上传/发布 |
-| `Tools/cn_kernel.py` | 远程 ZIP64 读取；`selftest / probe / index / fullindex / fetch / patch / pack` 七个子命令，仅标准库。`fullindex` 并发生成全设备 schema-2 索引 |
-| `Tools/DO_CN_KernelSource.h` | 设备端运行时，全内联实现，`#import` 进 `DOEnvironmentManager.m` 即可；**不改 .xcodeproj**。同时兼容 schema 1（SHA-256）与 schema 2（CRC32） |
+| `Tools/cn_kernel.py` | 远程 ZIP64 读取；`selftest / probe / index / fullindex / fetch / patch / pack` 七个子命令，仅标准库。`fullindex` 并发生成全设备 schema-3 索引（boardconfig 精确选核） |
+| `Tools/DO_CN_KernelSource.h` | 设备端运行时，全内联实现，`#import` 进 `DOEnvironmentManager.m` 即可；**不改 .xcodeproj**。只接受 schema 3（boardconfig 精确选核；旧 schema 1/2 索引与旧缓存会被拒绝/清除并走 L2） |
 | `Tools/targets.txt` | 目标设备清单 |
 
 源码补丁只动 `DOEnvironmentManager.m` 一个文件：加一行 `#import`；把 `-accessibleKernelPath` 的下载块换成"先查内置索引，失败回落 `grab_images`"；给 `-accessibleSPTMPath` / `-accessibleTXMPath` 各加一个 bundle 内 `.im4p` 查找（离线包用 IM4P 原名，与 `grab_images` 写进 Documents 的文件一致）。补丁幂等，重复执行不会叠加。工程里已经链接 `libz.tbd`，所以 raw-deflate 解压不需要新增链接。
@@ -122,7 +122,7 @@ Relaxin 并不是"换了个国内下载源"。它把 kernelcache 里能静态确
 
 已验证：远程 ZIP64 目录解析（合成包自测）、Apple CDN 的 206 Range、真实 11.5 GB 与 7.9 GB 两份 IPSW 的 kernelcache / sptm / txm 定位与 SHA-256、补丁在真实 3.x 源码上的精确 diff 与幂等性、**GitHub Actions 全量编译 + 重打包 + 产物上传**（单设备版 run `42813628737`，15 步全绿，产出 4 个 IPA/TIPA 共 244 MB）、全量索引小样本（真实固件 4 条）、**CRC32 端到端**（真实 18,620,103 字节内核 inflate 后计算 `0x98e5063d`，与 ZIP 中央目录一致）。
 
-**全量构建已实测通过**：run `42818631584`，16 步全绿、21 分钟。生成 schema-2 索引 4,892,462 字节、**5,468 条** `<机型>|<Build>`，覆盖 **126 个设备标识**（设备目录共 181 个，其余没有支持范围内的固件），`skipped=0`；产物为 2 个 IPA/TIPA 共 111 MB，IPA 内已核对含该索引。
+**全量构建已实测通过**：run `42818631584`，16 步全绿、21 分钟。生成 schema-2（旧版，已作废）索引 4,892,462 字节、**5,468 条** `<机型>|<Build>`，覆盖 **126 个设备标识**（设备目录共 181 个，其余没有支持范围内的固件），`skipped=0`；产物为 2 个 IPA/TIPA 共 111 MB，IPA 内已核对含该索引。
 
 未执行：**真机越狱验证**（需要你自己的设备）。
 

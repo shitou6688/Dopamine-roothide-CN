@@ -34,7 +34,7 @@
 //  with a hard size cap, explicit short-read rejection, 120 s / 900 s
 //  timeouts and three attempts per candidate.
 //
-//  Schema 2 indexes one entry per <hw.machine>|<kern.osversion> for every
+//  Schema 3 indexes one entry per <hw.machine>|<kern.osversion> for every
 //  iPhone/iPad/iPod and every firmware Dopamine supports, so any supported
 //  device installed with a normal (non-TrollStore) signature is covered.
 //
@@ -52,10 +52,13 @@
 // no project file change (BaseBin/dopamine/Makefile additionally gets -lz).
 #import <zlib.h>
 
-// schema 1 = single-target index with SHA-256 digests (offline/exact builds)
-// schema 2 = full-coverage index with ZIP CRC32 digests (no payload download
-//            at build time, thousands of <device>|<build> entries)
-#define DOCN_INDEX_SCHEMA 2
+// schema 3 = boardconfig-exact selection (Info.DeviceClass must equal the
+//            device's boardconfig, Research skipped, no first-identity
+//            fallback). Schema 1/2 indexes could contain another chip's
+//            kernel from a shared IPSW, so they are rejected outright and
+//            the device falls back to L2. Entries carry SHA-256 (single
+//            target) or ZIP CRC32 (full coverage) digests.
+#define DOCN_INDEX_SCHEMA 3
 #define DOCN_HTTP_TIMEOUT 120.0
 #define DOCN_HTTP_RESOURCE_TIMEOUT 900.0
 #define DOCN_MAX_ATTEMPTS 3
@@ -92,7 +95,7 @@ static NSDictionary *DOCNLoadIndex(NSString *documentsDir) {
     if (![index isKindOfClass:NSDictionary.class]) return nil;
     NSNumber *schema = index[@"schema"];
     if (![schema isKindOfClass:NSNumber.class] ||
-        (schema.integerValue != 1 && schema.integerValue != DOCN_INDEX_SCHEMA)) {
+        schema.integerValue != DOCN_INDEX_SCHEMA) {
         NSLog(@"[CNKernel] index schema rejected: %@", schema);
         return nil;
     }
@@ -121,11 +124,11 @@ static uint32_t DOCNCRC32(NSData *data) {
 
 static BOOL DOCNVerifyImage(NSData *data, NSDictionary *info) {
     if (!data.length) return NO;
-    NSString *hash = info[@"sha256"];                 // schema 1
+    NSString *hash = info[@"sha256"];                 // schema 3 single target
     if ([hash isKindOfClass:NSString.class] && hash.length) {
         return [DOCNSHA256(data) isEqualToString:hash];
     }
-    NSNumber *crc = info[@"crc32"];                    // schema 2
+    NSNumber *crc = info[@"crc32"];                    // schema 3 full coverage
     if ([crc isKindOfClass:NSNumber.class]) {
         return DOCNCRC32(data) == (uint32_t)crc.unsignedIntValue;
     }
@@ -324,6 +327,106 @@ static NSData *DOCNFetchImage(NSDictionary *index, NSDictionary *entry,
     return nil;
 }
 
+
+// --- Cached-kernel validation (schema 3) -----------------------------------
+// Documents/kernelcache alone proves nothing: the pre-schema-3 index could
+// have downloaded another chip's kernel from a shared IPSW, and the old code
+// reused any existing file forever. A cache is only reused when a meta file
+// written by this schema (device + build + boardconfig + CRC32 of each
+// image) matches this device, or when the file verifies against the current
+// schema-3 index entry. Anything else is deleted so L1/L2 fetch it again.
+static NSString *DOCNCacheMetaPath(NSString *documentsDir) {
+    return [documentsDir stringByAppendingPathComponent:@"kernelcache.cnmeta.plist"];
+}
+
+static NSDictionary<NSString *, NSString *> *DOCNCacheDestinations(void) {
+    return @{@"kernel" : @"kernelcache", @"sptm" : @"sptm.im4p", @"txm" : @"txm.im4p"};
+}
+
+static void DOCNRemoveCachedKernel(NSString *documentsDir) {
+    for (NSString *name in DOCNCacheDestinations().allValues) {
+        [[NSFileManager defaultManager]
+            removeItemAtPath:[documentsDir stringByAppendingPathComponent:name] error:nil];
+    }
+    [[NSFileManager defaultManager] removeItemAtPath:DOCNCacheMetaPath(documentsDir) error:nil];
+}
+
+static BOOL DOCNWriteCacheMeta(NSString *documentsDir) {
+    NSString *device = DOCNStringForSysctl("hw.machine");
+    NSString *build = DOCNStringForSysctl("kern.osversion");
+    NSString *boardconfig = DOCNStringForSysctl("hw.target").lowercaseString;
+    if (!device.length || !build.length) return NO;
+    NSMutableDictionary *meta = [@{
+        @"schema" : @(DOCN_INDEX_SCHEMA),
+        @"device" : device,
+        @"build" : build,
+        @"boardconfig" : boardconfig ?: @"",
+    } mutableCopy];
+    for (NSString *slot in DOCNCacheDestinations()) {
+        NSString *path = [documentsDir stringByAppendingPathComponent:DOCNCacheDestinations()[slot]];
+        NSData *data = [NSData dataWithContentsOfFile:path];
+        if (data.length) meta[[slot stringByAppendingString:@"CRC32"]] = @(DOCNCRC32(data));
+    }
+    if (!meta[@"kernelCRC32"]) return NO;
+    return [meta writeToFile:DOCNCacheMetaPath(documentsDir) atomically:YES];
+}
+
+static BOOL DOCNValidateCachedKernel(NSString *documentsDir) {
+    NSString *kernelPath = [documentsDir stringByAppendingPathComponent:@"kernelcache"];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:kernelPath]) return NO;
+    NSString *device = DOCNStringForSysctl("hw.machine");
+    NSString *build = DOCNStringForSysctl("kern.osversion");
+    NSString *boardconfig = DOCNStringForSysctl("hw.target").lowercaseString;
+
+    NSDictionary *meta = [NSDictionary dictionaryWithContentsOfFile:DOCNCacheMetaPath(documentsDir)];
+    if ([meta isKindOfClass:NSDictionary.class] &&
+        [meta[@"schema"] isKindOfClass:NSNumber.class] &&
+        [meta[@"schema"] integerValue] == DOCN_INDEX_SCHEMA &&
+        [meta[@"device"] isEqual:device] && [meta[@"build"] isEqual:build] &&
+        (!boardconfig.length || ![meta[@"boardconfig"] length] ||
+         [meta[@"boardconfig"] isEqual:boardconfig])) {
+        BOOL ok = YES;
+        for (NSString *slot in DOCNCacheDestinations()) {
+            NSNumber *crc = meta[[slot stringByAppendingString:@"CRC32"]];
+            if (![crc isKindOfClass:NSNumber.class]) continue;
+            NSString *path = [documentsDir stringByAppendingPathComponent:DOCNCacheDestinations()[slot]];
+            NSData *data = [NSData dataWithContentsOfFile:path];
+            if (!data.length || DOCNCRC32(data) != (uint32_t)crc.unsignedIntValue) { ok = NO; break; }
+        }
+        if (ok && [meta[@"kernelCRC32"] isKindOfClass:NSNumber.class]) return YES;
+    }
+
+    // No usable meta (e.g. cache left by a schema 1/2 build): keep the file
+    // only if it verifies against the current schema-3 index entry for this
+    // exact device+build, then stamp a meta for next time.
+    NSDictionary *index = DOCNLoadIndex(documentsDir);
+    NSDictionary *entry = index[@"entries"][[NSString stringWithFormat:@"%@|%@", device, build]];
+    if ([entry isKindOfClass:NSDictionary.class] &&
+        [entry[@"kernel"] isKindOfClass:NSDictionary.class]) {
+        NSString *entryBoard = entry[@"boardconfig"];
+        BOOL boardOK = !entryBoard.length || !boardconfig.length ||
+                       [entryBoard.lowercaseString isEqual:boardconfig];
+        NSData *kernel = [NSData dataWithContentsOfFile:kernelPath];
+        if (boardOK && DOCNVerifyImage(kernel, entry[@"kernel"])) {
+            BOOL ok = YES;
+            for (NSString *slot in @[@"sptm", @"txm"]) {
+                if (![entry[slot] isKindOfClass:NSDictionary.class]) continue;
+                NSString *path = [documentsDir stringByAppendingPathComponent:DOCNCacheDestinations()[slot]];
+                NSData *data = [NSData dataWithContentsOfFile:path];
+                if (data.length && !DOCNVerifyImage(data, entry[slot])) { ok = NO; break; }
+            }
+            if (ok) {
+                DOCNWriteCacheMeta(documentsDir);
+                return YES;
+            }
+        }
+    }
+
+    NSLog(@"[CNKernel] discarding unverified cached kernelcache for %@|%@ (stale/wrong-chip cache)", device, build);
+    DOCNRemoveCachedKernel(documentsDir);
+    return NO;
+}
+
 static BOOL DOCNTryIndexDownload(NSString *documentsDir) {
     NSDictionary *index = DOCNLoadIndex(documentsDir);
     if (!index) return NO;
@@ -341,16 +444,17 @@ static BOOL DOCNTryIndexDownload(NSString *documentsDir) {
     if (![firmwareURLs isKindOfClass:NSArray.class] || firmwareURLs.count == 0) return NO;
     NSLog(@"[CNKernel] L1 index hit %@ (%lu mirror(s))", key, (unsigned long)firmwareURLs.count);
 
-    NSDictionary<NSString *, NSString *> *destinations = @{
-        @"kernel" : @"kernelcache",
-        @"sptm"   : @"sptm.im4p",
-        @"txm"    : @"txm.im4p",
-    };
+    NSDictionary<NSString *, NSString *> *destinations = DOCNCacheDestinations();
     BOOL ok = YES;
     for (NSString *slot in @[@"kernel", @"sptm", @"txm"]) {
         if (![entry[slot] isKindOfClass:NSDictionary.class]) continue;  // optional images
         NSString *destination = [documentsDir stringByAppendingPathComponent:destinations[slot]];
-        if ([[NSFileManager defaultManager] fileExistsAtPath:destination]) continue;
+        if ([[NSFileManager defaultManager] fileExistsAtPath:destination]) {
+            NSData *existing = [NSData dataWithContentsOfFile:destination];
+            if (DOCNVerifyImage(existing, entry[slot])) continue;
+            NSLog(@"[CNKernel] cached %@ does not match schema-3 index; re-downloading", slot);
+            [[NSFileManager defaultManager] removeItemAtPath:destination error:nil];
+        }
         NSData *data = DOCNFetchImage(index, entry, slot, firmwareURLs);
         if (!data || !DOCNWriteAtomically(data, destination)) {
             NSLog(@"[CNKernel] failed to materialize %@; falling back to L2", slot);
@@ -360,10 +464,9 @@ static BOOL DOCNTryIndexDownload(NSString *documentsDir) {
     }
     if (!ok) {
         // Avoid leaving a half-populated Documents directory behind.
-        for (NSString *name in destinations.allValues) {
-            [[NSFileManager defaultManager]
-                removeItemAtPath:[documentsDir stringByAppendingPathComponent:name] error:nil];
-        }
+        DOCNRemoveCachedKernel(documentsDir);
+    } else {
+        DOCNWriteCacheMeta(documentsDir);
     }
     return ok;
 }
