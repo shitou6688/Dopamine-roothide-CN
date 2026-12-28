@@ -109,8 +109,17 @@ class RemoteZip:
         for attempt in range(self.retries):
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout) as r:
-                    return r.read(), dict(r.headers)
-            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                    chunks = []
+                    while True:
+                        chunk = r.read(65536)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                    data = b"".join(chunks)
+                    if length is not None and len(data) != length:
+                        raise RuntimeError(f"short range read: wanted {length}, got {len(data)}")
+                    return data, dict(r.headers)
+            except Exception as exc:  # URLError, IncompleteRead, timeouts, resets
                 last = exc
                 time.sleep(1 + attempt)
         raise RuntimeError(f"request failed after {self.retries} tries: {last}")
@@ -130,10 +139,18 @@ class RemoteZip:
             return b""
         if start < 0 or start + length > self.size:
             raise ValueError(f"range {start}+{length} outside file ({self.size})")
-        data, _ = self._request(start, length)
-        if len(data) != length:
-            raise RuntimeError(f"short range read: wanted {length}, got {len(data)}")
-        return data
+        # Some proxies/CDN edges truncate large Range responses; 256 KiB
+        # sub-ranges keep every request small and individually retryable.
+        out = bytearray()
+        pos = start
+        while pos < start + length:
+            want = min(262144, start + length - pos)
+            data, _ = self._request(pos, want)
+            if len(data) != want:
+                raise RuntimeError(f"short range read: wanted {want}, got {len(data)}")
+            out += data
+            pos += want
+        return bytes(out)
 
     def _eocd(self) -> tuple[int, int, int]:
         # EOCD + ZIP64 locator + ZIP64 EOCD fit comfortably in 64 KiB.
