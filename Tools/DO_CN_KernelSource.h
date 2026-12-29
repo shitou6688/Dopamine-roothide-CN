@@ -8,7 +8,13 @@
 //
 //  Hybrid kernel acquisition (three layers)
 //  ---------------------------------------
-//  L1  Build-time index (main path, mainland-China friendly).
+//  L1  Server index -> build-time index (main path, mainland friendly).
+//      A gzipped copy of the index is fetched from ModelScope first
+//      (5 s timeout, strict validation, cached in Documents); any failure
+//      silently falls back to the bundled index below, then to L2. Fixing
+//      one entry on the server therefore reaches installed apps without a
+//      repackage, and a corrected entry also invalidates a cached kernel
+//      that no longer matches it (see DOCNValidateCachedKernel).
 //      All AppleDB metadata and every IPSW central directory were resolved on
 //      the GitHub Actions runner and shipped as KernelIndex.plist in the app
 //      bundle. This file never contacts api.appledb.dev. For a hit it issues
@@ -65,6 +71,8 @@
 // A CDN that ignores Range may stream the whole IPSW. Never buffer more than
 // this in memory; slice small accidental 200 responses instead.
 #define DOCN_MAX_ACCIDENTAL_FULL_RESPONSE (128ULL * 1024 * 1024)
+#define DOCN_SERVER_INDEX_URL @"https://www.modelscope.cn/datasets/qwer1234561476/jumo/resolve/master/DopamineKernelIndex.plist.gz"
+#define DOCN_SERVER_INDEX_TIMEOUT 5.0
 
 static NSString *DOCNStringForSysctl(const char *name) {
     size_t size = 0;
@@ -84,14 +92,12 @@ static NSString *DOCNBundlePath(NSString *name) {
     return [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:name];
 }
 
-static NSDictionary *DOCNLoadIndex(NSString *documentsDir) {
-    // Advanced users can drop a KernelIndexOverride.plist into Documents to
-    // point at a mainland mirror without rebuilding the IPA.
-    NSString *override = [documentsDir stringByAppendingPathComponent:@"KernelIndexOverride.plist"];
-    NSDictionary *index = [NSDictionary dictionaryWithContentsOfFile:override];
-    if (!index) {
-        index = [NSDictionary dictionaryWithContentsOfFile:DOCNBundlePath(@"KernelIndex.plist")];
-    }
+static NSData *DOCNHTTPFetch(NSURL *url, uint64_t start, uint64_t length, NSTimeInterval timeout);
+static BOOL DOCNWriteAtomically(NSData *data, NSString *destination);
+static uint32_t DOCNCRC32(NSData *data);
+static BOOL DOCNVerifyImage(NSData *data, NSDictionary *info);
+
+static NSDictionary *DOCNParseIndex(NSDictionary *index) {
     if (![index isKindOfClass:NSDictionary.class]) return nil;
     NSNumber *schema = index[@"schema"];
     if (![schema isKindOfClass:NSNumber.class] ||
@@ -101,6 +107,148 @@ static NSDictionary *DOCNLoadIndex(NSString *documentsDir) {
     }
     if (![index[@"entries"] isKindOfClass:NSDictionary.class]) return nil;
     return index;
+}
+
+static NSDictionary *DOCNLoadIndexFile(NSString *path) {
+    return DOCNParseIndex([NSDictionary dictionaryWithContentsOfFile:path]);
+}
+
+// The server index is only trusted when it is at least as new and at least
+// as complete as the bundled one, and this device's entry is well formed
+// and points at Apple's CDN. Anything else is discarded whole; the bundled
+// index is used instead and the user sees nothing.
+static BOOL DOCNIndexEntryValid(NSDictionary *entry, NSString *boardconfig) {
+    if (![entry isKindOfClass:NSDictionary.class]) return NO;
+    NSString *entryBoard = entry[@"boardconfig"];
+    if ([entryBoard isKindOfClass:NSString.class] && entryBoard.length &&
+        boardconfig.length &&
+        ![entryBoard.lowercaseString isEqual:boardconfig]) return NO;
+    NSArray *urls = entry[@"firmwareURLs"];
+    if (![urls isKindOfClass:NSArray.class] || urls.count == 0) return NO;
+    NSSet *hosts = [NSSet setWithObjects:@"updates.cdn-apple.com",
+                    @"adcdownload.apple.com", @"download.developer.apple.com", nil];
+    for (id candidate in urls) {
+        if (![candidate isKindOfClass:NSString.class]) return NO;
+        NSURL *url = [NSURL URLWithString:candidate];
+        if (![url.scheme isEqual:@"https"] || ![hosts containsObject:url.host]) return NO;
+    }
+    for (NSString *slot in @[@"kernel", @"sptm", @"txm"]) {
+        NSDictionary *info = entry[slot];
+        if (!info) {
+            if ([slot isEqual:@"kernel"]) return NO;
+            continue;
+        }
+        if (![info isKindOfClass:NSDictionary.class]) return NO;
+        NSNumber *offset = info[@"offset"];
+        NSNumber *length = info[@"length"];
+        NSNumber *size = info[@"size"] ?: info[@"uncompressedSize"];
+        if (![offset isKindOfClass:NSNumber.class] ||
+            ![length isKindOfClass:NSNumber.class] || length.unsignedLongLongValue == 0 ||
+            ![size isKindOfClass:NSNumber.class] || size.unsignedLongLongValue == 0) return NO;
+        BOOL hasDigest = [info[@"crc32"] isKindOfClass:NSNumber.class] ||
+            ([info[@"sha256"] isKindOfClass:NSString.class] && [info[@"sha256"] length] == 64);
+        if (!hasDigest) return NO;
+    }
+    return YES;
+}
+
+static BOOL DOCNServerIndexValid(NSDictionary *index, NSDictionary *bundle) {
+    if (!index) return NO;
+    NSDictionary *entries = index[@"entries"];
+    NSDictionary *coverage = index[@"coverage"];
+    NSNumber *declared = [coverage isKindOfClass:NSDictionary.class] ? coverage[@"entries"] : nil;
+    if ([declared isKindOfClass:NSNumber.class] &&
+        declared.unsignedIntegerValue != entries.count) return NO;
+    if (bundle) {
+        if (entries.count < [bundle[@"entries"] count]) return NO;
+        NSString *generated = index[@"generatedAt"];
+        NSString *bundleGenerated = bundle[@"generatedAt"];
+        if ([generated isKindOfClass:NSString.class] &&
+            [bundleGenerated isKindOfClass:NSString.class] &&
+            [generated compare:bundleGenerated] == NSOrderedAscending) return NO;
+    }
+    NSString *device = DOCNStringForSysctl("hw.machine");
+    NSString *build = DOCNStringForSysctl("kern.osversion");
+    NSString *boardconfig = DOCNStringForSysctl("hw.target").lowercaseString;
+    if (!device.length || !build.length) return NO;
+    NSString *key = [NSString stringWithFormat:@"%@|%@", device, build];
+    NSDictionary *entry = entries[key];
+    if (entry) return DOCNIndexEntryValid(entry, boardconfig);
+    // Server index must not lose an entry the bundle already has.
+    return bundle[@"entries"][key] == nil;
+}
+
+static NSData *DOCNGunzip(NSData *data) {
+    if (data.length < 18) return nil;
+    z_stream stream;
+    memset(&stream, 0, sizeof(stream));
+    stream.next_in = (Bytef *)data.bytes;
+    stream.avail_in = (uInt)data.length;
+    if (inflateInit2(&stream, 15 + 16) != Z_OK) return nil;
+    NSMutableData *out = [NSMutableData dataWithCapacity:6 * 1024 * 1024];
+    unsigned char chunk[65536];
+    int status = Z_OK;
+    while (status == Z_OK) {
+        stream.next_out = chunk;
+        stream.avail_out = sizeof(chunk);
+        status = inflate(&stream, Z_NO_FLUSH);
+        NSUInteger produced = sizeof(chunk) - stream.avail_out;
+        if (produced) [out appendBytes:chunk length:produced];
+        if (out.length > 16 * 1024 * 1024) { inflateEnd(&stream); return nil; }
+    }
+    inflateEnd(&stream);
+    if (status != Z_STREAM_END || out.length < 100 * 1024) return nil;
+    return out;
+}
+
+static NSDictionary *DOCNLoadIndex(NSString *documentsDir) {
+    // Advanced users can drop a KernelIndexOverride.plist into Documents to
+    // point at a mainland mirror without rebuilding the IPA.
+    NSString *override = [documentsDir stringByAppendingPathComponent:@"KernelIndexOverride.plist"];
+    NSDictionary *overrideIndex = DOCNLoadIndexFile(override);
+    if (overrideIndex) return overrideIndex;
+
+    static NSDictionary *best = nil;
+    static NSDate *lastAttempt = nil;
+    @synchronized (@"DOCNLoadIndex") {
+        if (best && lastAttempt &&
+            [NSDate.date timeIntervalSinceDate:lastAttempt] < 15) {
+            return best;
+        }
+        NSDictionary *bundle = DOCNLoadIndexFile(DOCNBundlePath(@"KernelIndex.plist"));
+        NSString *cachePath = [documentsDir stringByAppendingPathComponent:@"KernelIndex.server.plist"];
+        NSDictionary *chosen = nil;
+
+        NSData *gz = DOCNHTTPFetch([NSURL URLWithString:DOCN_SERVER_INDEX_URL],
+                                   0, 0, DOCN_SERVER_INDEX_TIMEOUT);
+        if (gz.length >= 50 * 1024 && gz.length <= 2 * 1024 * 1024) {
+            NSData *raw = DOCNGunzip(gz);
+            id parsed = raw ? [NSPropertyListSerialization propertyListWithData:raw
+                options:NSPropertyListImmutable format:nil error:nil] : nil;
+            NSDictionary *server = DOCNParseIndex(parsed);
+            if (DOCNServerIndexValid(server, bundle)) {
+                DOCNWriteAtomically(raw, cachePath);
+                chosen = server;
+                NSLog(@"[CNKernel] server index accepted (%lu entries)",
+                      (unsigned long)[server[@"entries"] count]);
+            } else {
+                NSLog(@"[CNKernel] server index rejected; using local index");
+            }
+        } else {
+            NSLog(@"[CNKernel] server index unavailable; using local index");
+        }
+        if (!chosen) {
+            NSDictionary *cached = DOCNLoadIndexFile(cachePath);
+            if (DOCNServerIndexValid(cached, bundle)) {
+                chosen = cached;
+                NSLog(@"[CNKernel] using cached server index (%lu entries)",
+                      (unsigned long)[cached[@"entries"] count]);
+            }
+        }
+        best = chosen ?: bundle;
+        lastAttempt = NSDate.date;
+        return best;
+    }
 }
 
 static NSString *DOCNSHA256(NSData *data) {
@@ -378,6 +526,35 @@ static BOOL DOCNValidateCachedKernel(NSString *documentsDir) {
     NSString *build = DOCNStringForSysctl("kern.osversion");
     NSString *boardconfig = DOCNStringForSysctl("hw.target").lowercaseString;
 
+    // The current best index (server first) is the fingerprint: if a server
+    // update corrected this device's entry, the previously cached images no
+    // longer verify against it and are discarded for a fresh download. A
+    // meta file alone must not keep a superseded kernel alive.
+    NSDictionary *index = DOCNLoadIndex(documentsDir);
+    NSDictionary *entry = index[@"entries"][[NSString stringWithFormat:@"%@|%@", device, build]];
+    if ([entry isKindOfClass:NSDictionary.class] &&
+        [entry[@"kernel"] isKindOfClass:NSDictionary.class]) {
+        NSString *entryBoard = entry[@"boardconfig"];
+        BOOL ok = !entryBoard.length || !boardconfig.length ||
+                  [entryBoard.lowercaseString isEqual:boardconfig];
+        for (NSString *slot in @[@"kernel", @"sptm", @"txm"]) {
+            if (!ok) break;
+            if (![entry[slot] isKindOfClass:NSDictionary.class]) continue;
+            NSString *path = [documentsDir stringByAppendingPathComponent:DOCNCacheDestinations()[slot]];
+            NSData *data = [NSData dataWithContentsOfFile:path];
+            if (!data.length || !DOCNVerifyImage(data, entry[slot])) ok = NO;
+        }
+        if (ok) {
+            DOCNWriteCacheMeta(documentsDir);
+            return YES;
+        }
+        NSLog(@"[CNKernel] discarding cached kernelcache for %@|%@ (does not match current index entry)", device, build);
+        DOCNRemoveCachedKernel(documentsDir);
+        return NO;
+    }
+
+    // No index entry for this device+build (e.g. kernel came from L2): a
+    // schema-3 meta matching this device and the files' CRC32s is enough.
     NSDictionary *meta = [NSDictionary dictionaryWithContentsOfFile:DOCNCacheMetaPath(documentsDir)];
     if ([meta isKindOfClass:NSDictionary.class] &&
         [meta[@"schema"] isKindOfClass:NSNumber.class] &&
@@ -394,32 +571,6 @@ static BOOL DOCNValidateCachedKernel(NSString *documentsDir) {
             if (!data.length || DOCNCRC32(data) != (uint32_t)crc.unsignedIntValue) { ok = NO; break; }
         }
         if (ok && [meta[@"kernelCRC32"] isKindOfClass:NSNumber.class]) return YES;
-    }
-
-    // No usable meta (e.g. cache left by a schema 1/2 build): keep the file
-    // only if it verifies against the current schema-3 index entry for this
-    // exact device+build, then stamp a meta for next time.
-    NSDictionary *index = DOCNLoadIndex(documentsDir);
-    NSDictionary *entry = index[@"entries"][[NSString stringWithFormat:@"%@|%@", device, build]];
-    if ([entry isKindOfClass:NSDictionary.class] &&
-        [entry[@"kernel"] isKindOfClass:NSDictionary.class]) {
-        NSString *entryBoard = entry[@"boardconfig"];
-        BOOL boardOK = !entryBoard.length || !boardconfig.length ||
-                       [entryBoard.lowercaseString isEqual:boardconfig];
-        NSData *kernel = [NSData dataWithContentsOfFile:kernelPath];
-        if (boardOK && DOCNVerifyImage(kernel, entry[@"kernel"])) {
-            BOOL ok = YES;
-            for (NSString *slot in @[@"sptm", @"txm"]) {
-                if (![entry[slot] isKindOfClass:NSDictionary.class]) continue;
-                NSString *path = [documentsDir stringByAppendingPathComponent:DOCNCacheDestinations()[slot]];
-                NSData *data = [NSData dataWithContentsOfFile:path];
-                if (data.length && !DOCNVerifyImage(data, entry[slot])) { ok = NO; break; }
-            }
-            if (ok) {
-                DOCNWriteCacheMeta(documentsDir);
-                return YES;
-            }
-        }
     }
 
     NSLog(@"[CNKernel] discarding unverified cached kernelcache for %@|%@ (stale/wrong-chip cache)", device, build);

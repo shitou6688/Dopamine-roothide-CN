@@ -14,7 +14,8 @@
 
 **三层链路**
 
-- **L1**（主路，日志 `Downloading Kernel (CN hybrid L1)`）：查内置索引 → 每个文件 1 次 Range 请求 → raw inflate → CRC32 校验 → 写 `Documents/`。**不访问 `api.appledb.dev`**。
+- **L1**（主路，先服务器索引后内置索引）：打开时先拉魔搭直链的 gzip 服务器索引（`DopamineKernelIndex.plist.gz`，约 445KB，5 秒超时，校验 schema/条数/生成时间/本机条目/苹果 CDN 域名，任一不过整份丢弃），校验通过缓存到 `Documents/KernelIndex.server.plist`；服务器拉不到或文件不对时自动用缓存的服务器索引，再不行用包内索引，最后才走 L2。以后只更新服务器索引修条目，客户下次打开自动用新条目，已下错的缓存内核与新条目对不上会自动删掉重下，不用发新包。
+- **L1 内置索引**（原主路，日志 `Downloading Kernel (CN hybrid L1)`）：查内置索引 → 每个文件 1 次 Range 请求 → raw inflate → CRC32 校验 → 写 `Documents/`。**不访问 `api.appledb.dev`**。
 - **L2**（日志 `Falling back to hardened runtime resolve (L2)`）：索引未命中 → 加固 `grab_images()` 遍历 AppleDB 全部候选（https/http、ipsw/ota）、每个重试 3 次、按 BuildManifest Digest 校验、补齐 `kernelcache` / `sptm.im4p` / `txm.im4p`。**此层可能访问境外接口**，仅作兜底。
 - **L3**：上游失败路径，不下载数 GB 整包 IPSW。
 
