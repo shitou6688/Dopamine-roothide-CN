@@ -6,7 +6,7 @@
 
 | 能力 | 来源 | 作用 |
 | --- | --- | --- |
-| 构建期 `KernelIndex.plist`（全量约 5468 条） | 本仓库 CN 版 | 命中即只访问 Apple CDN，国内普通签名免代理 |
+| 构建期 `KernelIndex.plist`（全量约 5633 条） | 本仓库 CN 版 | 命中即只访问 Apple CDN，国内普通签名免代理 |
 | 加固版 `libgrabkernel2.a` / `libpartial.a` | 朋友修复版 | 索引未命中时运行时动态解析，新固件无需重打包也能尝试 |
 | `Accept-Encoding: identity`、Safari UA、`If-Range`/ETag、200 响应裁剪、短读拒绝、每候选重试 3 次 | 朋友版（L2）+ 已同步进 L1 | 弱网与 CDN 边缘更稳 |
 | `BuildManifest` SHA 摘要 / ZIP CRC32 / SHA-256 | 两边 | 损坏数据不落盘 |
@@ -32,7 +32,7 @@
 
 ## 全量覆盖（coverage=all，默认）
 
-单设备索引每条都要下载 17 MB kernelcache 算 SHA-256，几千条会跑爆 CI。全量索引改用 **ZIP 中央目录**里的信息：文件名、压缩方式、offset、length、原始大小、以及**未压缩数据的 CRC32**。构建机对每个 IPSW 只读尾部 64 KB、中央目录、几十字节的 local header 和 BuildManifest.plist，并发探测即可；设备端 inflate 后用 CRC32 验真（zlib 已链接）。真实固件实测：18,620,103 字节内核，计算 CRC32 `0x98e5063d` 与索引一致。
+单设备索引每条都要下载 17 MB kernelcache 算 SHA-256，几千条会跑爆 CI。全量索引改用 **ZIP 中央目录**里的信息：文件名、压缩方式、offset、length、原始大小、以及**未压缩数据的 CRC32**。构建机对每个 IPSW 只读尾部 64 KB、中央目录、几十字节的 local header 和 BuildManifest.plist，并发探测即可；设备端 inflate 后用 CRC32 验真（zlib 已链接）。真实固件实测：18,620,103 字节内核，计算 CRC32 `0x98e5063d` 与索引一致。全量目标 = ipsw.me 逐机型目录 + AppleDB 正式版补齐（ipsw.me 未逐机型列出的组合，如 15.7.1 / 18.6.1 的部分机型，约 160 条）；补齐条目选核仍按 boardconfig 精确匹配，匹配不到跳过走 L2。
 
 设备清单来自 `api.ipsw.me/v4/devices`，按 `-versionSupportString` 的范围过滤（iOS/iPadOS 15.0–18.7.1，A12/A13 PPL 分支另含 26.0–26.0.1），逐设备取其所有仍可访问的 IPSW 直链。索引键仍是 `<hw.machine>|<kern.osversion>`，命中就完全不碰 `appledb.dev`；查不到才回落到加固版 `grab_images()`（见合并版章节 L2）。
 

@@ -526,6 +526,28 @@ def cmd_selftest(_args) -> None:
             log("selftest OK: ZIP central directory, ZIP64 extras, ranges and payloads verified")
         finally:
             srv.shutdown()
+
+    supplement_payload = {
+        "version": "15.7.1", "build": "19H117", "beta": False, "rc": False,
+        "sources": [
+            {"type": "ota", "deviceMap": ["iPad8,11"],
+             "links": [{"url": "https://example.invalid/ota.zip"}]},
+            {"type": "ipsw", "deviceMap": ["iPad8,11", "iPad8,5", "iPhone99,9"],
+             "links": [{"url": "http://example.invalid/ipad.ipsw"},
+                       {"url": "https://example.invalid/ipad.ipsw",
+                        "preferred": True, "active": True}]},
+        ],
+    }
+    rows = _appledb_supplement_rows(
+        supplement_payload, "19H117", "15.7.1",
+        {"iPad8,11", "iPad8,5"}, {"iPad8,5|19H117"})
+    assert rows == {"iPad8,11|19H117": "https://example.invalid/ipad.ipsw"}, rows
+    assert _appledb_supplement_rows(
+        {**supplement_payload, "beta": True}, "19H117", "15.7.1",
+        {"iPad8,11"}, set()) == {}
+    assert _appledb_supplement_rows(
+        supplement_payload, "19H117", "15.7", {"iPad8,11"}, set()) == {}
+    log("selftest OK: AppleDB supplement adds only missing formal pairs")
     # Deflate path is covered by the real probe command; assert the primitive here.
     raw = b"hello kernelcache" * 100
     co = zlib.compressobj(6, zlib.DEFLATED, -15)
@@ -650,6 +672,112 @@ def _device_targets(device: str) -> list[tuple[str, str, str, str, list[str]]]:
     return out
 
 
+
+def _appledb_supplement_rows(payload, build: str, version: str,
+                             devices: set[str],
+                             existing: set[str]) -> dict[str, str]:
+    """Missing formal <device>|<build> -> IPSW URL rows from one AppleDB
+    per-build payload.
+
+    ipsw.me's per-device catalog omits some formal combinations (e.g.
+    15.7.1 / 18.6.1 for devices those releases were not pushed to, even
+    though a full IPSW with that device's BuildIdentity exists). AppleDB
+    registers those sources, so fullindex supplements from it. Beta/RC
+    payloads and version mismatches contribute nothing, and selection
+    still happens later by exact boardconfig -- a supplemented row whose
+    IPSW has no matching identity is skipped, never guessed.
+    """
+    if not isinstance(payload, dict):
+        return {}
+    if payload.get("beta") or payload.get("rc"):
+        return {}
+    if str(payload.get("version", "")) != version:
+        return {}
+    payload_build = str(payload.get("build") or payload.get("uniqueBuild") or build)
+    if payload_build != build:
+        return {}
+    rows: dict[str, str] = {}
+    for source in payload.get("sources", []):
+        if not isinstance(source, dict) or source.get("type") != "ipsw":
+            continue
+        links = [link for link in source.get("links") or []
+                 if isinstance(link, dict)
+                 and str(link.get("url", "")).startswith("https://")
+                 and link.get("active") is not False]
+        if not links:
+            continue
+        links.sort(key=lambda link: not link.get("preferred"))
+        url = str(links[0]["url"])
+        for device in source.get("deviceMap") or []:
+            key = f"{device}|{build}"
+            if device in devices and key not in existing and key not in rows:
+                rows[key] = url
+    return rows
+
+
+def _appledb_build_payload(os_str: str, build: str):
+    """One AppleDB per-build payload; None on 404 (wrong OS for the build)
+    or after retries. Supplement failure is logged, not fatal: the
+    ipsw.me targets still index, and coverage.appledbSupplement in the
+    plist makes a short supplement visible instead of silent."""
+    url = f"https://api.appledb.dev/ios/{os_str};{build}.json"
+    last = None
+    for attempt in range(3):
+        try:
+            return _get_json(url, timeout=25)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return None
+            last = exc
+        except Exception as exc:
+            last = exc
+        time.sleep(1 + attempt)
+    log(f"AppleDB supplement {os_str};{build} unavailable "
+        f"({type(last).__name__}: {last}); continuing with ipsw.me targets")
+    return None
+
+
+def _appledb_extra_targets(devices: list[str],
+                           targets: list[tuple[str, str, str, str, list[str]]],
+                           workers: int) -> list[tuple[str, str, str, str, list[str]]]:
+    """Formal pairs AppleDB registers but ipsw.me does not list per-device.
+
+    Only builds already present in the ipsw.me targets are queried (both
+    iOS and iPadOS endpoints), so the supplement can only complete known
+    formal builds, never invent new ones.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    device_set = set(devices)
+    existing = {f"{device}|{build}" for device, build, _v, _u, _b in targets}
+    builds: dict[str, str] = {}
+    for _device, build, version, _url, _boards in targets:
+        builds.setdefault(build, version)
+    jobs = [(os_str, build, version)
+            for build, version in sorted(builds.items())
+            for os_str in ("iOS", "iPadOS")]
+
+    def fetch(job):
+        os_str, build, version = job
+        payload = _appledb_build_payload(os_str, build)
+        rows = (_appledb_supplement_rows(payload, build, version,
+                                         device_set, existing)
+                if payload else {})
+        return build, version, rows
+
+    found: dict[str, tuple[str, str, str]] = {}
+    with ThreadPoolExecutor(max_workers=max(1, min(16, workers))) as pool:
+        for build, version, rows in pool.map(fetch, jobs):
+            for key, url in rows.items():
+                found.setdefault(key, (build, version, url))
+    extra = []
+    for key in sorted(found):
+        device = key.split("|", 1)[0]
+        build, version, url = found[key]
+        boards = _BOARDCONFIG_CACHE.get(device) or boardconfigs_for_device(device)
+        extra.append((device, build, version, url, boards))
+    return extra
+
 _RZ_CACHE: dict[str, RemoteZip] = {}
 _RZ_CACHE_LOCK = None
 
@@ -701,6 +829,14 @@ def cmd_fullindex(args) -> None:
     log(f"firmware pairs inside Dopamine's supported versions: {len(targets)}")
     if not targets:
         die("no firmware pairs found; check network access to api.ipsw.me")
+    ipsw_me_pairs = len(targets)
+    extra = _appledb_extra_targets(devices, targets, args.workers)
+    if extra:
+        targets.extend(extra)
+        log(f"AppleDB supplement: +{len(extra)} formal firmware pairs "
+            f"ipsw.me does not list per-device (total {len(targets)})")
+    else:
+        log("AppleDB supplement: no extra formal firmware pairs")
     if args.limit:
         targets = targets[:args.limit]
 
@@ -736,10 +872,12 @@ def cmd_fullindex(args) -> None:
     doc = {
         "schema": 3,
         "generatedAt": datetime.now(timezone.utc).isoformat(),
-        "source": "ipsw.me device catalog + Apple CDN ZIP central directories",
+        "source": "ipsw.me device catalog + AppleDB per-build supplement + Apple CDN ZIP central directories",
         "coverage": {
             "devices": len(devices),
             "firmwarePairs": len(targets),
+            "ipswMePairs": ipsw_me_pairs,
+            "appledbSupplement": len(extra),
             "entries": len(entries),
             "skipped": len(skipped),
         },
