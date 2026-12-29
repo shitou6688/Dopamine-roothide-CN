@@ -135,8 +135,8 @@ jobs:
           set -ex
           git clone --depth 1 https://github.com/CRKatri/trustcache.git trustcache-build
           cd trustcache-build
-          export CFLAGS="$CFLAGS -I$(brew --prefix openssl)/include -arch arm64"
-          export LDFLAGS="$LDFLAGS -L$(brew --prefix openssl)/lib -arch arm64"
+          export CFLAGS="$CFLAGS -I$(brew --prefix openssl)/include"
+          export LDFLAGS="$LDFLAGS -L$(brew --prefix openssl)/lib"
           gmake -j"$(sysctl -n hw.logicalcpu)" OPENSSL=1
           sudo cp trustcache /opt/procursus/bin/
 
