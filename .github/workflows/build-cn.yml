@@ -57,7 +57,7 @@ jobs:
     # Dopamine-roothide 3.x does not build with Xcode 26 / iPhoneOS26 SDK:
     # Apple clang 21's linker segfaults on watchdoghook.dylib. macos-15 ships
     # Xcode 16.4 (default), which is the toolchain this branch targets.
-    runs-on: macos-15
+    runs-on: macos-15-intel
     # The full-coverage index probes thousands of IPSW central directories.
     timeout-minutes: 240
     steps:
